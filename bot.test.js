@@ -1,0 +1,2 @@
+import {test} from 'node:test';import assert from 'node:assert/strict';import {catalog,view} from './api/interactions.js';
+test('strict filter and alternate cut',()=>{const files=catalog([{id:'a',name:'Dragon Ball Z Recut - 049 Alt [V3].mp4',size:1000000},{id:'b',name:'Dragon Ball Z Recut - 049 [V2].mp4'}]);assert.equal(files.length,1);assert.equal(files[0].ep,49);assert.match(view(files,'arc','1').content,/1.0 MB/);assert.match(view(files,'episode:1:0','a').components[0].components[1].url,/\?download$/);});
