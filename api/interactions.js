@@ -1,14 +1,123 @@
-import {verify,createPublicKey} from 'node:crypto';
-const arcs=[['Saiyan Arc',1,16],['Freeza Saga',17,50],['Cell Arc',51,87],['Buu Arc',88,126]];
-export function catalog(files){return files.flatMap(f=>{const name=f.name||'';const m=name.match(/(?:Recut\s*[-–]\s*|^)(\d{1,3})\b/i);return name.includes('[V3]')&&/\.mp4$/i.test(name)&&m&&f.id?[{...f,ep:Number(m[1])}]:[]}).sort((a,b)=>a.ep-b.ep||a.name.localeCompare(b.name));}
-const row=(...components)=>({type:1,components});
-const button=(label,id)=>({type:2,style:2,label,custom_id:id});
-const menu=(id,options)=>row({type:3,custom_id:id,options});
-const size=n=>`${(Number(n)/1e6).toFixed(1)} MB`;
-let cache,until=0;
-async function library(){if(cache&&Date.now()<until)return cache;const r=await fetch('https://pixeldrain.com/api/user/files',{headers:{Authorization:'Basic '+Buffer.from(':'+process.env.PIXELDRAIN_API_KEY).toString('base64')},signal:AbortSignal.timeout(8000)});if(!r.ok)throw Error('Pixeldrain HTTP '+r.status);const j=await r.json();if(!Array.isArray(j.files))throw Error('Unexpected catalog response');cache=catalog(j.files);until=Date.now()+300000;return cache;}
-export function view(files,id='home',value){if(id==='home')return {content:'**Dragon Ball Z Recut — V3**\nChoose an arc.',components:[menu('arc',arcs.map(([label,a,b],i)=>({label,value:String(i),description:`${files.filter(f=>f.ep>=a&&f.ep<=b).length} files available`}))) ]};if(id==='arc')id=`page:${value}:0`;if(id.startsWith('page:')){const [,a,p]=id.split(':').map((x,i)=>i?Number(x):x);const [name,min,max]=arcs[a];const all=files.filter(f=>f.ep>=min&&f.ep<=max);const items=all.slice(p*20,p*20+20);const components=[];if(items.length)components.push(menu(`episode:${a}:${p}`,items.map(f=>({label:f.name.slice(0,100),value:f.id,description:size(f.size)}))));components.push(row(...[p>0&&button('Previous',`page:${a}:${p-1}`),(p+1)*20<all.length&&button('Next',`page:${a}:${p+1}`),button('All arcs','home')].filter(Boolean)));return {content:`**${name}** — ${all.length} files\n${items.map(f=>`${f.name} — ${size(f.size)}`).join('\n')}`.slice(0,1950),components};}if(id.startsWith('episode:')){const f=files.find(f=>f.id===value);if(!f)return view(files);const worker=1+Math.floor(Math.random()*5);const url=`https://pd${worker}.sriflix.online/api/file/${encodeURIComponent(f.id)}`;const [,a,p]=id.split(':');return {content:`**${f.name}**\n${size(f.size)}\n${url}`,components:[row({type:2,style:5,label:'Watch',url},{type:2,style:5,label:'Download',url:url+'?download'},button('Back',`page:${a}:${p}`))]};}return view(files);}
-export default async function handler(req,res){if(req.method!=='POST')return res.status(405).end();const chunks=[];for await(const c of req)chunks.push(c);const raw=Buffer.concat(chunks);try{const key=createPublicKey({key:Buffer.concat([Buffer.from('302a300506032b6570032100','hex'),Buffer.from(process.env.DISCORD_PUBLIC_KEY,'hex')]),format:'der',type:'spki'});if(!verify(null,Buffer.concat([Buffer.from(req.headers['x-signature-timestamp']||''),raw]),key,Buffer.from(req.headers['x-signature-ed25519']||'','hex')))return res.status(401).end();}catch{return res.status(401).end();}const i=JSON.parse(raw);if(i.type===1)return res.json({type:1});const user=i.member?.user?.id||i.user?.id;const allowed=(process.env.ALLOWED_USER_IDS||'').split(',').map(x=>x.trim()).filter(Boolean);if(!allowed.includes(user))return res.json({type:4,data:{content:'Access denied.',flags:64}});if(i.type!==2&&i.type!==3)return res.status(400).end();const {waitUntil}=await import('@vercel/functions');waitUntil(update(i));return res.json(i.type===3?{type:6}:{type:5,data:{flags:64}});}
-export const config={api:{bodyParser:false}};
+import { verify, createPublicKey } from 'node:crypto';
+import { waitUntil } from '@vercel/functions';
+import { arcs, createLibrary, inArc } from '../lib/albums.js';
+import { createLinks } from '../lib/links.js';
+export { catalog } from '../lib/albums.js';
 
-async function update(i){let data;try{data=view(await library(),i.data.custom_id||'home',i.data.values?.[0]);}catch(e){data={content:'Catalog unavailable: '+e.message,components:[]};}const r=await fetch(`https://discord.com/api/v10/webhooks/${i.application_id}/${i.token}/messages/@original`,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({...data,allowed_mentions:{parse:[]}})});if(!r.ok)console.error('Discord update failed',r.status);}
+const library = createLibrary(300_000);
+const EPHEMERAL = 64;
+const COMPONENTS_V2 = 1 << 15;
+const row = (...components) => ({ type: 1, components });
+const button = (label, custom_id) => ({ type: 2, style: 2, label, custom_id });
+const link = (label, url) => ({ type: 2, style: 5, label, url });
+const menu = (custom_id, options) => row({ type: 3, custom_id, options });
+const size = n => (Number(n) / 1e6).toFixed(1) + ' MB';
+const text = content => ({ type: 10, content });
+const message = (...components) => ({ flags: COMPONENTS_V2, components, allowed_mentions: { parse: [] } });
+const homeButton = () => button('All arcs', 'home');
+
+function home() {
+  return message(text('**Dragon Ball Z Recut — V3**\nChoose an arc.'),
+    menu('arc', arcs.map(({ name, min, max }, i) => ({
+      label: name, value: String(i), description: `Episodes ${min}–${max}`,
+    }))));
+}
+
+export async function view(files, id = 'home', value, env = process.env) {
+  if (id === 'home') return home();
+  if (id === 'arc') id = 'page:' + value + ':0';
+  const [kind, index, page] = id.split(':');
+  const a = Number(index), p = Number(page);
+  if (!Number.isInteger(a) || !arcs[a] || !Number.isInteger(p) || p < 0) return home();
+  const all = inArc(files, a);
+  const items = all.slice(p * 20, p * 20 + 20);
+  if (kind === 'page') {
+    const lines = items.map(f => f.name + ' — ' + size(f.size));
+    const title = `**${arcs[a].name}** — ${all.length} files`;
+    const components = [text([title, ...lines].join('\n').slice(0, 1950))];
+    if (items.length) components.push(menu(`episode:${a}:${p}`, items.map(f => ({
+      label: f.name.slice(0, 100), value: f.id, description: size(f.size),
+    }))));
+    components.push(row(...[
+      p > 0 && button('Previous', `page:${a}:${p - 1}`),
+      (p + 1) * 20 < all.length && button('Next', `page:${a}:${p + 1}`),
+      homeButton(),
+    ].filter(Boolean)));
+    return message(...components);
+  }
+  const f = items.find(item => item.id === value);
+  if (kind !== 'episode' || !f) return home();
+  const back = button('Back', `page:${a}:${p}`);
+  let urls;
+  try {
+    urls = await createLinks(a, f.id, env);
+  } catch {
+    return message(text('Playback is not configured. Check the Worker URL and signing secret.'), row(back));
+  }
+  return message(
+    text(`**${f.name}**\n${size(f.size)} · Links expire <t:${urls.exp}:R>`),
+    { type: 12, items: [{ media: { url: urls.watch }, description: f.name.slice(0, 1024) }] },
+    row(link('Watch', urls.watch), link('Download', urls.download), back),
+  );
+}
+
+// A pre-upgrade message must clear legacy content when switching to Components V2.
+function edit(i, data) {
+  return i.message?.content ? { ...data, content: null } : data;
+}
+
+export const config = { api: { bodyParser: false } };
+
+export default async function handler(req, res) {
+  if (req.method !== 'POST') return res.status(405).end();
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  const raw = Buffer.concat(chunks);
+  try {
+    const key = createPublicKey({
+      key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'),
+        Buffer.from(process.env.DISCORD_PUBLIC_KEY, 'hex')]), format: 'der', type: 'spki',
+    });
+    const signed = Buffer.concat([Buffer.from(req.headers['x-signature-timestamp'] || ''), raw]);
+    const signature = Buffer.from(req.headers['x-signature-ed25519'] || '', 'hex');
+    if (!verify(null, signed, key, signature)) return res.status(401).end();
+  } catch {
+    return res.status(401).end();
+  }
+  const i = JSON.parse(raw);
+  if (i.type === 1) return res.json({ type: 1 });
+  const user = i.member?.user?.id || i.user?.id;
+  const allowed = (process.env.ALLOWED_USER_IDS || '').split(',').map(x => x.trim()).filter(Boolean);
+  if (!allowed.includes(user)) {
+    return res.json({ type: 4, data: { content: 'Access denied.', flags: EPHEMERAL } });
+  }
+  if (i.type === 2) return res.json({ type: 4, data: { ...home(), flags: COMPONENTS_V2 | EPHEMERAL } });
+  if (i.type !== 3) return res.status(400).end();
+  if (i.data.custom_id === 'home') return res.json({ type: 7, data: edit(i, home()) });
+  waitUntil(update(i).catch(() => console.error('Interaction update failed')));
+  return res.json({ type: 6 });
+}
+
+export async function update(i) {
+  let data;
+  try {
+    const id = i.data.custom_id;
+    const value = i.data.values?.[0];
+    const arc = Number(id === 'arc' ? value : id.split(':')[1]);
+    data = await view(await library(arc), id, value);
+  } catch {
+    data = message(text('Catalog unavailable. Try again shortly.'), row(homeButton()));
+  }
+  const endpoint = `https://discord.com/api/v10/webhooks/${i.application_id}/${i.token}/messages/@original`;
+  const patch = body => fetch(endpoint, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(12_000), body: JSON.stringify(edit(i, body)),
+  });
+  let response = await patch(data);
+  // Some media URLs are rejected during validation. Keep the private controls usable.
+  if (response.status === 400 && data.components.some(c => c.type === 12)) {
+    response = await patch(message(...data.components.map(c => c.type === 12
+      ? text('Discord could not show the player. Use Watch to open the video.') : c)));
+  }
+  if (!response.ok) console.error('Discord update failed', response.status);
+}

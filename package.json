@@ -1,15 +1,22 @@
 {
   "name": "dbz-private-browser",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "type": "module",
   "scripts": {
     "test": "node --test",
-    "register": "node register.js"
+    "register": "node register.js",
+    "worker:check": "wrangler deploy --dry-run",
+    "worker:deploy": "wrangler deploy",
+    "worker:probe": "node --env-file-if-exists=.env.local scripts/probe.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": "24.x"
   },
   "dependencies": {
     "@vercel/functions": "^2.0.0"
+  },
+  "private": true,
+  "devDependencies": {
+    "wrangler": "4.176.0"
   }
 }
